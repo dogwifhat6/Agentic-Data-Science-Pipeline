@@ -2,6 +2,13 @@ openai
 langgraph
 langchain-core
 psycopg2-binary
+sqlalchemy
 pymongo
 pandas
+numpy
+scikit-learn
+matplotlib
+jupyter_client
+ipykernel
+ddgs
 python-dotenv

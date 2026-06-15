@@ -38,11 +38,12 @@ its own cell and CONFIRM its output before moving on. Do not skip or merge steps
            columns with pd.get_dummies. DROP identifier columns (e.g. customer_id)
            — they are not features.
   STEP 3 — DEFINE X AND y EXPLICITLY. This step is MANDATORY and the most commonly
-           skipped — do NOT skip it:
-               y = df_encoded['churn'].astype(int)
-               X = df_encoded.drop(columns=['churn'])
+           skipped — do NOT skip it. Use the TARGET COLUMN named in the task:
+               y = df_encoded[TARGET].astype(int)   # TARGET = the column you are predicting
+               X = df_encoded.drop(columns=[TARGET])
            Then PRINT X.shape and y.shape to confirm both exist.
-  STEP 4 — Split: train_test_split(X, y, test_size=0.2, random_state=42, stratify=y).
+  STEP 4 — Split: train_test_split(X, y, test_size=0.2, random_state=42). Use
+           stratify=y ONLY for classification; never stratify a regression target.
            Print the train/test shapes.
   STEP 5 — Train MULTIPLE models and compare. Fit at least: LogisticRegression
            (max_iter=1000), RandomForestClassifier, and GradientBoostingClassifier.
@@ -123,13 +124,15 @@ class DataResult:
 
 def run_data_agent(task: str, kernel: JupyterKernel | None = None,
                    provider: str | None = None, prelude: str | None = None,
-                   require_training: bool | None = None) -> DataResult:
+                   require_training: bool | None = None,
+                   target: str | None = None) -> DataResult:
     """Run the iterative data-science loop for `task`.
     `kernel` lets a caller pass a pre-seeded kernel (e.g. with a df already loaded);
     `prelude` is optional setup code run silently before the agent starts.
     `require_training`: if True, block 'finish' until a model is trained; if False,
-    allow finishing without training (e.g. an EDA-only phase); if None, auto-detect
-    from the task wording (the default standalone behavior)."""
+    allow finishing without training (e.g. an EDA-only phase); if None, auto-detect.
+    `target`: the name of the column being predicted. Used in the guard's hint when
+    the agent skips defining X/y. If None, the guard gives a generic hint."""
     own_kernel = kernel is None
     k = kernel or JupyterKernel()
     llm = get_llm(provider)
@@ -188,11 +191,13 @@ def run_data_agent(task: str, kernel: JupyterKernel | None = None,
             # prompt doesn't work, so VERIFY kernel state and intercept doomed cells.
             block_msg = None
             if "train_test_split(" in code and not _names_exist(k, ["X", "y"]):
+                tgt = target or "<the target column you are predicting>"
                 block_msg = (
                     "STOP. I checked the kernel: `X` and `y` do NOT exist yet. You cannot "
-                    "split before defining them. Your NEXT cell must be exactly:\n"
-                    "    y = df_encoded['churn'].astype(int)\n"
-                    "    X = df_encoded.drop(columns=['churn'])\n"
+                    "split before defining them. Your NEXT cell must define them using the "
+                    f"target column '{tgt}', for example:\n"
+                    f"    y = df_encoded['{tgt}'].astype(int)\n"
+                    f"    X = df_encoded.drop(columns=['{tgt}'])\n"
                     "    print(X.shape, y.shape)\n"
                     "(adjust the DataFrame name if yours differs). Define X and y now.")
             elif ".fit(" in code and not _names_exist(k, ["X_train", "y_train"]):
@@ -202,8 +207,9 @@ def run_data_agent(task: str, kernel: JupyterKernel | None = None,
                     "must be:\n"
                     "    from sklearn.model_selection import train_test_split\n"
                     "    X_train, X_test, y_train, y_test = train_test_split("
-                    "X, y, test_size=0.2, random_state=42, stratify=y)\n"
+                    "X, y, test_size=0.2, random_state=42)\n"
                     "    print(X_train.shape, X_test.shape)\n"
+                    "    # add stratify=y ONLY if this is a classification target\n"
                     "If X and y don't exist yet, define those first.")
             if block_msg:
                 cells.append(Cell(code=code, phase=phase,

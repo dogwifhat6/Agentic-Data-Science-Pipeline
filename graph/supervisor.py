@@ -16,6 +16,7 @@ from agents.sql_agent import run_sql_agent
 from agents.data_agent import run_data_agent
 from agents.ml_researcher import run_ml_researcher
 from tools.kernel import JupyterKernel
+from tools.fixed_eda import eda_cells
 from db_access.csv_export import export_query_to_csv
 from tools.notebook_writer import write_notebook
 from graph.state import AppState
@@ -49,7 +50,7 @@ SUPERVISOR_SYS = """You are the supervisor of a telecom data team.
 Look at the request and the work done so far, then route to the right specialist.
 
 Specialists available:
-- sql: answers questions about the telecom database (customers, churn, billing, etc.)
+- sql: answers questions about the relational database by querying its tables.
 - data: does data science IN A NOTEBOOK — EDA, charts, preprocessing, training ML models.
         If a request needs data FROM the database first AND THEN analysis/modeling,
         route to 'sql' first; once the data is fetched, route to 'data'.
@@ -103,16 +104,27 @@ def sql_node(state: AppState) -> dict:
     return {"sql_result": result.__dict__}             # store the SQLResult as a dict
 
 
-def _handoff_prelude(state: AppState) -> tuple[str, dict] | tuple[None, None]:
+def _run_slug(request: str) -> str:
+    """A unique, human-readable name for this run: first words of the request + a
+    timestamp. Used to name the CSV and notebook so runs never overwrite each other
+    (and a new problem can never silently reuse a stale CSV from an old one)."""
+    import re
+    from datetime import datetime
+    words = re.findall(r"[a-z0-9]+", request.lower())[:4]
+    base = "_".join(words)[:40] or "run"
+    return f"{base}_{datetime.now().strftime('%m%d_%H%M%S')}"
+
+
+def _handoff_prelude(state: AppState, run_name: str) -> tuple[str, dict] | tuple[None, None]:
     """SQL -> Data handoff via CSV. The SQL agent's query result is exported to a
     full CSV file (no row cap), then the data agent's kernel reads that file.
     Returns (prelude_code, csv_metadata). The rows live only in the file + kernel,
-    never in any LLM context."""
+    never in any LLM context. The CSV is uniquely named per run."""
     sql = state.get("sql_result")
     if not sql or sql.get("error") or not sql.get("sql"):
         return None, None
     try:
-        meta = export_query_to_csv(sql["sql"], name="ml_dataset")   # full result -> CSV
+        meta = export_query_to_csv(sql["sql"], name=run_name)   # full result -> unique CSV
     except Exception as e:
         return None, {"error": f"CSV export failed: {e}"}
 
@@ -125,26 +137,17 @@ def _handoff_prelude(state: AppState) -> tuple[str, dict] | tuple[None, None]:
     return prelude, meta
 
 
-def _extract_eda_summary(cells) -> str:
-    """Pull the EDA findings out of the executed cells — the stdout/result text from
-    df.info(), describe(), value_counts(), etc. This is the INFORMATION about the data
-    (not the rows) that the researcher reasons over."""
-    parts = []
-    for c in cells:
-        text = c.output.summary_for_model()      # no kwargs — version-agnostic
-        if text and text != "(no output)":
-            parts.append(text[:600])             # truncate per-cell here instead
-    return "\n".join(parts)[:4000]   # keep it compact for the researcher's prompt
-
-
-def _finalize_data_result(request, cells, summary, error, meta, prelude, theory=None):
-    """Write the notebook and build the data_result dict (shared by both flows)."""
+def _finalize_data_result(request, cells, summary, error, meta, prelude,
+                          run_name, theory=None):
+    """Write the (uniquely-named) notebook and build the data_result dict."""
     import os
-    nb_path = write_notebook(request, cells, summary, "data_agent_session.ipynb")
+    nb_path = write_notebook(request, cells, summary, f"session_{run_name}.ipynb")
     phases = list(dict.fromkeys(c.phase for c in cells if c.phase))
     all_code = "\n".join(c.code for c in cells)
     trained = ".fit(" in all_code and "train_test_split" in all_code
-    csv_path = os.path.abspath(os.path.join("exports", "ml_dataset.csv")) if prelude else None
+    # the REAL csv path comes from the export metadata (unique per run) — never a
+    # hardcoded shared filename that a later run could overwrite or stale-read.
+    csv_path = (meta or {}).get("path") if prelude else None
 
     dr = {
         "summary": summary, "n_cells": len(cells), "phases": phases,
@@ -160,11 +163,79 @@ def _finalize_data_result(request, cells, summary, error, meta, prelude, theory=
     return dr
 
 
+def _infer_target(request: str, columns: list[str]) -> str:
+    """Figure out which column is the prediction target, generically (no hardcoding).
+    Priority: (1) a column name explicitly in the request, (2) LLM pick from the column
+    list, (3) last column as a last resort. Prefers exact word matches so 'predict the
+    class column' picks 'class', not a loosely-related column."""
+    import re
+    req = request.lower()
+    # 1a. exact whole-word column match in the request (strongest signal)
+    for col in columns:
+        if re.search(rf"\b{re.escape(col.lower())}\b", req):
+            return col
+    # 1b. substring match (weaker, but catches e.g. 'churn rate')
+    for col in columns:
+        if col.lower() in req:
+            return col
+    # 2. LLM fallback: which column is being predicted?
+    try:
+        llm = get_llm()
+        resp = llm.generate([
+            {"role": "system", "content":
+             "Given a user request and a list of dataframe columns, reply with ONLY the "
+             "single column name (from the list) that is the prediction target. "
+             "It MUST be one of the provided columns. No other text."},
+            {"role": "user", "content": f"Request: {request}\nColumns: {columns}"},
+        ])
+        guess = (resp.text or "").strip().strip("'\"")
+        if guess in columns:
+            return guess
+    except Exception:
+        pass
+    return columns[-1] if columns else "target"   # last resort
+
+
+def _run_fixed_eda(kernel, target, prelude):
+    """Run the deterministic EDA cells (no LLM) on the kernel. Returns
+    (cells, eda_summary_dict). The prelude (data load) is recorded as cell 1 so the
+    notebook stays reproducible. The last cell prints a JSON summary we parse out."""
+    from agents.data_agent import Cell
+    import json as _json
+    cells = []
+    # record the data-load prelude as the first visible cell (reproducibility)
+    out = kernel.run(prelude)
+    cells.append(Cell(code=prelude, phase="setup", output=out))
+
+    summary = {}
+    for phase, code in eda_cells(target):
+        out = kernel.run(code)
+        cells.append(Cell(code=code, phase=phase, output=out))
+        # the final cell prints the JSON summary — capture it
+        text = (out.stdout or "").strip()
+        if text.startswith("{"):
+            try:
+                summary = _json.loads(text)
+            except (ValueError, _json.JSONDecodeError):
+                pass
+    return cells, summary
+
+
 def data_node(state: AppState) -> dict:
     """The Data agent as a graph node. For modeling tasks it runs a 3-phase flow on
     ONE shared kernel: EDA -> ML researcher -> guided modeling. The kernel keeps df
     and all EDA state alive across phases. For non-modeling tasks it runs once."""
-    prelude, meta = _handoff_prelude(state)
+    run_name = _run_slug(state["request"])
+    prelude, meta = _handoff_prelude(state, run_name)
+
+    # If the export itself failed, STOP — do not let the agent run dataless and
+    # invent data, and never fall back to a stale CSV from a previous run.
+    if meta and meta.get("error"):
+        return {"data_result": {
+            "summary": f"Could not run analysis: {meta['error']}",
+            "n_cells": 0, "notebook": None, "had_data_handoff": False,
+            "error": meta["error"],
+        }}
 
     sql = state.get("sql_result")
     if sql is not None and (sql.get("error") or not sql.get("sql")) and prelude is None:
@@ -177,42 +248,49 @@ def data_node(state: AppState) -> dict:
     wants_model = any(w in state["request"].lower() for w in
                       ("train", "model", "predict", "classif", "regress"))
 
-    # ---- SPLIT FLOW: EDA -> research -> guided modeling (only when modeling + data) ----
+    # ---- SPLIT FLOW: fixed EDA -> research -> guided modeling (modeling + data) ----
     if wants_model and prelude is not None:
+        target = _infer_target(state["request"], meta["columns"])
         k = JupyterKernel()
         try:
-            # PHASE 1 — EDA only (no training; finish allowed without a model)
-            eda_task = (
-                f"The data is ALREADY LOADED as a pandas DataFrame `df` "
-                f"({meta['rows']} rows, columns: {meta['columns']}). DO NOT invent data. "
-                f"Do EXPLORATORY DATA ANALYSIS ONLY: df.shape, df.info(), df.describe(), "
-                f"the target ('churn') distribution, and a chart. Do NOT train any model. "
-                f"When the EDA is done, finish.")
-            eda = run_data_agent(eda_task, kernel=k, prelude=prelude, require_training=False)
+            # PHASE 1 — FIXED EDA (deterministic, NO LLM calls). Runs the standard
+            # inspection cells and captures a structured JSON summary of the findings.
+            eda_cells_run, eda_summary = _run_fixed_eda(k, target, prelude)
 
-            # extract the EDA findings and have the researcher produce guidance
-            eda_summary = _extract_eda_summary(eda.cells)
-            research = run_ml_researcher(state["request"], meta["columns"], eda_summary)
+            # PHASE 2 — researcher reasons over the STRUCTURED findings (not scraped text)
+            research = run_ml_researcher(state["request"], meta["columns"],
+                                         eda_summary or "(EDA summary unavailable)")
             print("\n=== ML RESEARCHER GUIDANCE ===")
             print(research.guidance)
             print("\n=== THEORY (why these choices) ===")
-            print(research.theory, "\n")
+            print(research.theory)
+            print("(grounded in knowledge sections: "
+                  + ", ".join(research.sections_used) + ")\n")
 
-            # PHASE 2 — guided modeling on the SAME kernel (df + EDA vars still alive)
+            # PHASE 3 — guided modeling on the SAME kernel. The agent now has the POWER
+            # to preprocess (drop columns, normalize, handle imbalance) based on the
+            # findings — those are judgment calls, so the agent acts, guided by research.
+            ttype = (eda_summary or {}).get("target_type", "classification")
             model_task = (
-                f"The DataFrame `df` is already loaded and you have already explored it. "
-                f"Now train models to answer: {state['request']}\n\n"
-                f"Use ONLY scikit-learn models (sklearn). Follow this expert guidance "
-                f"from the ML researcher:\n{research.guidance}\n\n"
-                f"Define X and y, split (stratify), train the recommended models, tune "
-                f"the best, and evaluate with the recommended metric. Report results.")
-            model = run_data_agent(model_task, kernel=k, require_training=True)
+                f"The DataFrame `df` is already loaded and the fixed EDA has already run "
+                f"(its findings are below). The target column to predict is '{target}'. "
+                f"This is a {ttype.upper()} problem — use {ttype}-appropriate models and "
+                f"metrics (if regression: regressors, RMSE/MAE/R^2; never classifiers).\n\n"
+                f"EDA findings:\n{__import__('json').dumps(eda_summary, default=str)}\n\n"
+                f"Expert guidance from the ML researcher:\n{research.guidance}\n\n"
+                f"Now do the MODELING. You have full discretion to PREPROCESS first based "
+                f"on the findings and guidance: drop unhelpful columns (e.g. high-cardinality "
+                f"IDs), normalize/scale features if their ranges differ, encode categoricals, "
+                f"and handle class imbalance. Then define X and y (y = the '{target}' column), "
+                f"{'split with stratify=y' if ttype == 'classification' else 'split WITHOUT stratify (regression targets cannot be stratified)'}, "
+                f"train the recommended scikit-learn models, tune the best, "
+                f"and evaluate with the recommended metric. Report results.")
+            model = run_data_agent(model_task, kernel=k, require_training=True, target=target)
 
-            cells = eda.cells + model.cells
-            summary = model.summary
-            error = model.error
+            cells = eda_cells_run + model.cells
             return {"data_result": _finalize_data_result(
-                state["request"], cells, summary, error, meta, prelude, research.theory)}
+                state["request"], cells, model.summary, model.error, meta, prelude,
+                run_name, research.theory)}
         finally:
             k.shutdown()
 
@@ -224,7 +302,8 @@ def data_node(state: AppState) -> dict:
                 f"Begin with df.shape, df.info(), df.describe().\n\nTask: {state['request']}")
     result = run_data_agent(task, prelude=prelude)
     return {"data_result": _finalize_data_result(
-        state["request"], result.cells, result.summary, result.error, meta, prelude)}
+        state["request"], result.cells, result.summary, result.error, meta, prelude,
+        run_name)}
 
 
 def route_decision(state: AppState) -> str:

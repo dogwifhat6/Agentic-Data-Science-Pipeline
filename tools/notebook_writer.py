@@ -76,5 +76,6 @@ def write_notebook(task: str, cells: list, summary: str, path: str) -> str:
         },
         "nbformat": 4, "nbformat_minor": 5,
     }
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(notebook, indent=1), encoding="utf-8")
     return path
