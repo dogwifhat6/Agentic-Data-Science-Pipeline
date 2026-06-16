@@ -15,6 +15,8 @@ from llm import get_llm
 from agents.sql_agent import run_sql_agent
 from agents.data_agent import run_data_agent
 from agents.ml_researcher import run_ml_researcher
+from agents.critic import run_critic
+from knowledge.problem_history import record_result, read_history
 from tools.kernel import JupyterKernel
 from tools.fixed_eda import eda_cells
 from db_access.csv_export import export_query_to_csv
@@ -221,6 +223,17 @@ def _run_fixed_eda(kernel, target, prelude):
     return cells, summary
 
 
+def _table_from_sql(sql: str) -> str:
+    """Extract the primary table name from a SELECT's FROM clause, for the history key.
+    Handles schema-qualified names (public.insurance -> insurance) so the same table
+    always produces the same key regardless of how the SQL agent wrote it."""
+    import re
+    # match optional schema prefix, capture the final table identifier
+    m = re.search(r"\bfrom\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)",
+                  sql or "", re.IGNORECASE)
+    return m.group(1).lower() if m else "dataset"
+
+
 def data_node(state: AppState) -> dict:
     """The Data agent as a graph node. For modeling tasks it runs a 3-phase flow on
     ONE shared kernel: EDA -> ML researcher -> guided modeling. The kernel keeps df
@@ -251,21 +264,27 @@ def data_node(state: AppState) -> dict:
     # ---- SPLIT FLOW: fixed EDA -> research -> guided modeling (modeling + data) ----
     if wants_model and prelude is not None:
         target = _infer_target(state["request"], meta["columns"])
+        dataset = _table_from_sql((state.get("sql_result") or {}).get("sql", ""))
+        past = read_history(dataset, target)   # what we tried on this problem before
         k = JupyterKernel()
         try:
             # PHASE 1 — FIXED EDA (deterministic, NO LLM calls). Runs the standard
             # inspection cells and captures a structured JSON summary of the findings.
             eda_cells_run, eda_summary = _run_fixed_eda(k, target, prelude)
 
-            # PHASE 2 — researcher reasons over the STRUCTURED findings (not scraped text)
+            # PHASE 2 — researcher reasons over the STRUCTURED findings + PAST attempts
             research = run_ml_researcher(state["request"], meta["columns"],
-                                         eda_summary or "(EDA summary unavailable)")
+                                         eda_summary or "(EDA summary unavailable)",
+                                         history=past)
             print("\n=== ML RESEARCHER GUIDANCE ===")
             print(research.guidance)
             print("\n=== THEORY (why these choices) ===")
             print(research.theory)
             print("(grounded in knowledge sections: "
-                  + ", ".join(research.sections_used) + ")\n")
+                  + ", ".join(research.sections_used) + ")")
+            if past:
+                print("(informed by past attempts on this problem)")
+            print()
 
             # PHASE 3 — guided modeling on the SAME kernel. The agent now has the POWER
             # to preprocess (drop columns, normalize, handle imbalance) based on the
@@ -287,10 +306,27 @@ def data_node(state: AppState) -> dict:
                 f"and evaluate with the recommended metric. Report results.")
             model = run_data_agent(model_task, kernel=k, require_training=True, target=target)
 
+            # PHASE 4 — CRITIC verifies the real result (not the agent's self-report),
+            # then we RECORD the verified verdict to this problem's history so the next
+            # run's researcher learns from it. This closes the learning loop.
+            verdict = run_critic(eda_summary, model.cells)
+            hist_path = record_result(dataset, target, verdict)
+            print("=== CRITIC VERDICT (verified) ===")
+            print(f"trained={verdict.trained} sound={verdict.sound} "
+                  f"{verdict.metric_name}={verdict.metric_value}")
+            print(verdict.assessment)
+            print(f"(recorded to {hist_path})\n")
+
             cells = eda_cells_run + model.cells
-            return {"data_result": _finalize_data_result(
+            dr = _finalize_data_result(
                 state["request"], cells, model.summary, model.error, meta, prelude,
-                run_name, research.theory)}
+                run_name, research.theory)
+            dr["critic"] = {
+                "trained": verdict.trained, "sound": verdict.sound,
+                "metric": f"{verdict.metric_name}={verdict.metric_value}",
+                "assessment": verdict.assessment,
+            }
+            return {"data_result": dr}
         finally:
             k.shutdown()
 

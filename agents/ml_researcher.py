@@ -151,10 +151,11 @@ def _llm_json(llm, system: str, user: str, fallback):
 # ---------------- main entry ----------------
 
 def run_ml_researcher(problem: str, columns: list[str], eda_summary,
-                      provider: str | None = None) -> ResearchResult:
+                      provider: str | None = None, history: str = "") -> ResearchResult:
     """Research how best to model this problem. `eda_summary` may be the structured
-    dict from the fixed EDA (preferred) or a plain string. Returns grounded
-    guidance + theory, and logs the synthesis to the dynamic research cache."""
+    dict from the fixed EDA (preferred) or a plain string. `history` is the verified
+    record of PAST attempts on this exact problem (from the critic) — used to repeat
+    what worked and avoid what didn't. Returns grounded guidance + theory."""
     llm = get_llm(provider)
 
     # pick + load static knowledge BEFORE stringifying the EDA (we need the dict)
@@ -169,6 +170,11 @@ def run_ml_researcher(problem: str, columns: list[str], eda_summary,
     context = (f"Task: {problem}\n"
                f"Columns: {columns}\n"
                f"EDA findings:\n{eda_text}")
+    # PAST ATTEMPTS on this exact problem (verified by the critic) — strongest signal:
+    # repeat what worked, avoid what the critic flagged.
+    if history:
+        context += (f"\n\nPAST VERIFIED ATTEMPTS on this problem (repeat what worked, "
+                    f"avoid what was flagged):\n{history}")
 
     # STEP 1 — decide what to search for
     queries = _llm_json(llm, QUERY_SYS, context, fallback=[f"{problem} best model"])

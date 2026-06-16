@@ -48,6 +48,11 @@ def _format_results(state: AppState) -> str:
             parts.append(f"Data agent could not complete: {data['error']}")
         else:
             parts.append(f"Data agent summary (UNVERIFIED self-report): {data.get('summary')}")
+            if data.get("critic"):
+                cr = data["critic"]
+                parts.append(f"CRITIC VERDICT (VERIFIED — trust this over the self-report): "
+                             f"trained={cr['trained']}, sound={cr['sound']}, {cr['metric']}. "
+                             f"{cr['assessment']}")
             parts.append(f"Data agent ran {data.get('n_cells', 0)} notebook cells "
                          f"across phases: {', '.join(data.get('phases', [])) or 'n/a'}.")
             if data.get("dataset_rows"):
