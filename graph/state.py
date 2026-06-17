@@ -12,6 +12,8 @@ from typing import TypedDict, Any
 class AppState(TypedDict, total=False):
     # --- input ---
     request: str                 # the user's natural-language request
+    upload_path: str             # optional: path to an uploaded CSV/Excel file (bypasses SQL)
+    file_type: str               # 'csv' | 'excel' when an upload is used
 
     # --- supervisor's decision ---
     route: str                   # which worker the supervisor chose: 'sql' | 'done' (more later)

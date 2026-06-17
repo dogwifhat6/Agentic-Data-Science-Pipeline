@@ -61,11 +61,49 @@ If the request has already been fully answered by prior work, route to 'done'.
 Route to exactly one destination by calling the route tool."""
 
 
+def _is_analysis_request(request: str) -> bool:
+    """Decide if the user wants ANALYSIS (explore/visualize, no model) vs MODELING
+    (train/predict). The supervisor LLM classifies — more robust than keywords."""
+    # fast path: explicit modeling verbs almost always mean modeling
+    r = request.lower()
+    if any(w in r for w in ("train", "predict", "model", "classif", "regress", "forecast")):
+        return False
+    llm = get_llm()
+    resp = llm.generate([
+        {"role": "system", "content":
+         "Classify the user's data request as either 'analysis' (they want to explore, "
+         "visualize, summarize, or understand the data — charts, EDA, correlations) or "
+         "'modeling' (they want to train/build a predictive model). Reply with ONLY the "
+         "single word: analysis OR modeling."},
+        {"role": "user", "content": request},
+    ])
+    return (resp.text or "").strip().lower().startswith("analysis")
+
+
+def _run_charts(kernel, target, run_name):
+    """Run the deterministic core charts (analysis flow), returning the cells."""
+    from agents.data_agent import Cell
+    from tools.fixed_charts import chart_cells
+    cells = []
+    for phase, code in chart_cells(target):
+        out = kernel.run(code)
+        cells.append(Cell(code=code, phase=phase, output=out))
+    return cells
+
+
 def supervisor_node(state: AppState) -> dict:
     """Classify + route. Writes 'route' and 'reason' to state. Increments the step counter."""
     steps = state.get("steps", 0) + 1
     if steps > MAX_STEPS:                              # circuit breaker fires
         return {"route": "done", "reason": "max steps reached", "steps": steps}
+
+    # If the user uploaded a file, the data is already in hand — skip SQL entirely
+    # and go straight to the data specialist (unless analysis is already done).
+    if state.get("upload_path"):
+        if "data_result" in state:
+            return {"route": "done", "reason": "uploaded-file analysis complete", "steps": steps}
+        return {"route": "data", "reason": "user uploaded a data file; analyze it directly",
+                "steps": steps}
 
     llm = get_llm()
     # summarize what's been done — INCLUDING whether each step actually succeeded.
@@ -115,6 +153,33 @@ def _run_slug(request: str) -> str:
     words = re.findall(r"[a-z0-9]+", request.lower())[:4]
     base = "_".join(words)[:40] or "run"
     return f"{base}_{datetime.now().strftime('%m%d_%H%M%S')}"
+
+
+def _upload_prelude(state: AppState, run_name: str) -> tuple[str, dict] | tuple[None, None]:
+    """Upload -> Data handoff. The user provided a CSV or Excel file directly (no DB).
+    Read it into the kernel as `df`. pandas reads both formats, so this covers CSV
+    upload AND Excel-as-input in one path. Returns (prelude_code, metadata)."""
+    import os
+    import pandas as pd
+    path = state.get("upload_path")
+    if not path:
+        return None, None
+    if not os.path.exists(path):
+        return None, {"error": f"uploaded file not found: {path}"}
+    ftype = state.get("file_type") or ("excel" if path.lower().endswith((".xlsx", ".xls")) else "csv")
+    try:
+        # read once here just to capture metadata (shape/columns) for the handoff message
+        df = pd.read_excel(path) if ftype == "excel" else pd.read_csv(path)
+    except Exception as e:
+        return None, {"error": f"could not read uploaded file: {e}"}
+
+    reader = "pd.read_excel" if ftype == "excel" else "pd.read_csv"
+    prelude = (
+        "import pandas as pd\n"
+        f"df = {reader}(r'{path}')\n"
+        "print('Loaded df from uploaded file:', df.shape)"
+    )
+    return prelude, {"path": os.path.abspath(path), "rows": len(df), "columns": list(df.columns)}
 
 
 def _handoff_prelude(state: AppState, run_name: str) -> tuple[str, dict] | tuple[None, None]:
@@ -239,7 +304,11 @@ def data_node(state: AppState) -> dict:
     ONE shared kernel: EDA -> ML researcher -> guided modeling. The kernel keeps df
     and all EDA state alive across phases. For non-modeling tasks it runs once."""
     run_name = _run_slug(state["request"])
-    prelude, meta = _handoff_prelude(state, run_name)
+    # Two front doors: an uploaded CSV/Excel file (no DB), or the SQL->CSV handoff.
+    if state.get("upload_path"):
+        prelude, meta = _upload_prelude(state, run_name)
+    else:
+        prelude, meta = _handoff_prelude(state, run_name)
 
     # If the export itself failed, STOP — do not let the agent run dataless and
     # invent data, and never fall back to a stale CSV from a previous run.
@@ -261,10 +330,36 @@ def data_node(state: AppState) -> dict:
     wants_model = any(w in state["request"].lower() for w in
                       ("train", "model", "predict", "classif", "regress"))
 
+    # ---- ANALYSIS FLOW: explore + visualize, NO training (when intent is analysis) ----
+    if prelude is not None and not wants_model and _is_analysis_request(state["request"]):
+        target = _infer_target(state["request"], meta["columns"]) if meta.get("columns") else None
+        k = JupyterKernel()
+        try:
+            # fixed EDA (reuses the deterministic profiler) + fixed core charts
+            eda_cells_run, eda_summary = _run_fixed_eda(k, target, prelude)
+            chart_cells_run = _run_charts(k, target, run_name)
+            # a few LLM-chosen charts ON TOP (hybrid): let the data agent add custom views
+            extra_task = (
+                f"The DataFrame `df` is loaded and core charts already exist. Add 2-3 "
+                f"ADDITIONAL insightful visualizations specific to THIS data "
+                f"(columns: {meta['columns']}). Use matplotlib/seaborn. Do NOT train any "
+                f"model. When done, finish.")
+            extra = run_data_agent(extra_task, kernel=k, require_training=False)
+            cells = eda_cells_run + chart_cells_run + extra.cells
+            return {"data_result": _finalize_data_result(
+                state["request"], cells, "Exploratory data analysis with visualizations.",
+                extra.error, meta, prelude, run_name, None)}
+        finally:
+            k.shutdown()
+
     # ---- SPLIT FLOW: fixed EDA -> research -> guided modeling (modeling + data) ----
     if wants_model and prelude is not None:
         target = _infer_target(state["request"], meta["columns"])
-        dataset = _table_from_sql((state.get("sql_result") or {}).get("sql", ""))
+        if state.get("upload_path"):
+            import os
+            dataset = os.path.splitext(os.path.basename(state["upload_path"]))[0].lower()
+        else:
+            dataset = _table_from_sql((state.get("sql_result") or {}).get("sql", ""))
         past = read_history(dataset, target)   # what we tried on this problem before
         k = JupyterKernel()
         try:
@@ -303,7 +398,13 @@ def data_node(state: AppState) -> dict:
                 f"and handle class imbalance. Then define X and y (y = the '{target}' column), "
                 f"{'split with stratify=y' if ttype == 'classification' else 'split WITHOUT stratify (regression targets cannot be stratified)'}, "
                 f"train the recommended scikit-learn models, tune the best, "
-                f"and evaluate with the recommended metric. Report results.")
+                f"and evaluate with the recommended metric.\n\n"
+                f"CRITICAL — METRIC SCALE: if you transform the target (e.g. log-transform "
+                f"'{target}'), you MUST inverse-transform the predictions (e.g. np.expm1) "
+                f"BACK to the original units before computing and reporting the final "
+                f"metric. The reported {('MAE/RMSE' if ttype == 'regression' else 'metric')} "
+                f"must be in the target's ORIGINAL units (e.g. real dollars, not log-dollars), "
+                f"so it is interpretable and comparable across runs. Report results.")
             model = run_data_agent(model_task, kernel=k, require_training=True, target=target)
 
             # PHASE 4 — CRITIC verifies the real result (not the agent's self-report),
