@@ -14,18 +14,32 @@ You are given the user's question and the raw results gathered by specialist age
 
 Rules:
 - Answer ONLY using the provided results. Do not invent or estimate any numbers.
+- The SQL result rows are the ACTUAL data — if the answer is a value in those rows
+  (e.g. a rate, count, or average), READ IT and report it. Do not say a value is
+  missing if it appears in the result rows.
+- If a file was stored in the database, confirm it plainly (table name + row count).
 - Some results are labeled "VERIFIED" or "VERIFIED FACT" — these are derived from the
   actual code/data and OVERRIDE any "UNVERIFIED self-report". If a self-report claims
   something a verified fact contradicts, believe the VERIFIED fact and report honestly.
 - Do not add outside knowledge, benchmarks, or industry comparisons.
 - Be concise and direct. State the finding, with the actual figures from the data.
 - If a result looks unverified or empty, say so plainly rather than guessing.
-- Round long decimals sensibly (e.g. 0.427 -> 42.7%)."""
+- Round long decimals sensibly (e.g. 0.42709... -> 42.7%)."""
 
 
 def _format_results(state: AppState) -> str:
     """Collect whatever workers produced into a compact text block for the prompt."""
     parts = []
+
+    ingest = state.get("ingest_result")
+    if ingest:
+        if ingest.get("error"):
+            parts.append(f"Database ingestion error: {ingest['error']}")
+        else:
+            parts.append(f"VERIFIED: the uploaded file was stored in the database as table "
+                         f"'{ingest['table']}' ({ingest['rows']} rows, columns: "
+                         f"{ingest['columns']}). The SQL agent can now query this table.")
+
     sql = state.get("sql_result")
     if sql:
         if sql.get("error"):
@@ -33,12 +47,22 @@ def _format_results(state: AppState) -> str:
         else:
             rows = sql.get("rows") or []
             parts.append(f"SQL query: {sql.get('sql')}")
-            # This 'rows' is only a 100-row PREVIEW (the guard's LIMIT). The full dataset
-            # was exported to CSV — the real count is in data_result, not here.
-            parts.append(f"SQL query ran successfully (preview of {len(rows)} rows shown; "
-                         f"full result was exported for analysis — see dataset size below).")
             if rows:
                 parts.append(f"Columns: {list(rows[0].keys())}")
+                # SHOW THE ACTUAL VALUES. For an aggregate or small result these ARE
+                # the answer. Rows are already capped upstream (guard LIMIT / fetchmany),
+                # so context stays bounded; show up to 20 to keep the prompt compact.
+                preview = rows[:20]
+                parts.append("SQL result rows (the actual data — use these to answer):")
+                for r in preview:
+                    parts.append(f"  {dict(r)}")
+                if len(rows) > len(preview):
+                    parts.append(f"  ... ({len(rows) - len(preview)} more rows not shown)")
+                parts.append("(If a full dataset was also exported for analysis, its true "
+                             "total row count is reported below under the data agent — the "
+                             "rows above may be only a preview, not the full count.)")
+            else:
+                parts.append("SQL query returned no rows.")
             if state.get("qa_exhausted"):
                 parts.append("NOTE: this result did not pass verification — flag it as unverified.")
 

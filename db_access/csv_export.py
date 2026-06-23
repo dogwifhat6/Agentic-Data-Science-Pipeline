@@ -6,6 +6,9 @@ WHY this exists: the SQL guard adds LIMIT 100 to protect the LLM CONTEXT from hu
 results. But for ML/analysis we want the FULL dataset — and a CSV file never touches
 the LLM context, so there's no reason to cap it. This is the data-plane handoff:
 SQL writes a file, the data agent reads the file. Rows never pass through any prompt.
+
+CONNECTION CONFIG is env-driven (same as postgres.py): localhost:5433 on the host,
+service name `postgres`:5432 inside Docker.
 """
 import re
 import os
@@ -13,8 +16,14 @@ import pandas as pd
 import psycopg2
 
 # Same limited role as everywhere else — read-only on source data.
-AGENT_DB = dict(host="localhost", port=5433, dbname="telecom",
-                user="agent_user", password="agent_pw")
+# Defaults match a host run; docker-compose overrides these env vars.
+AGENT_DB = dict(
+    host=os.getenv("AGENT_DB_HOST", "localhost"),
+    port=int(os.getenv("AGENT_DB_PORT", "5433")),
+    dbname=os.getenv("AGENT_DB_NAME", "telecom"),
+    user=os.getenv("AGENT_DB_USER", "agent_user"),
+    password=os.getenv("AGENT_DB_PASSWORD", "agent_pw"),
+)
 
 EXPORT_DIR = "exports"   # CSVs land here; you can open/edit them yourself
 

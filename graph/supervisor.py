@@ -4,7 +4,7 @@ The supervisor graph, built with the low-level StateGraph API so every routing
 decision is visible (not hidden inside a create_supervisor helper).
 
 Flow:
-    START -> supervisor -> (conditional) -> sql -> supervisor -> ... -> END
+    START -> supervisor -> (conditional) -> sql | data | ingest -> supervisor -> ... -> END
 
 The supervisor classifies the request, routes to a worker, the worker runs and
 writes its result back to state, control returns to the supervisor, which decides
@@ -27,6 +27,10 @@ from graph.synthesizer import synthesizer_node
 
 MAX_STEPS = 5   # circuit breaker — the "most expensive mistake" guard. Never omit this.
 
+# keywords that signal the user wants an uploaded file STORED in the database
+_STORE_WORDS = ("store", "save", "ingest", "database", " db ", "into the table",
+                "load it into", "load into", "put it in", "add to the db", "persist")
+
 # The supervisor decides a route via a tool call, giving us a clean structured choice.
 ROUTER_TOOL = [{
     "type": "function",
@@ -38,8 +42,10 @@ ROUTER_TOOL = [{
             "properties": {
                 "destination": {
                     "type": "string",
-                    "enum": ["sql", "data", "done"],   # grows as we add workers (mongo...)
-                    "description": "'sql' for database questions; 'data' for analysis/EDA/ML on data; 'done' when fully answered.",
+                    "enum": ["sql", "data", "ingest", "done"],   # grows as we add workers (mongo...)
+                    "description": ("'sql' for database questions; 'data' for analysis/EDA/ML on data; "
+                                    "'ingest' to load a user-uploaded CSV into the database; "
+                                    "'done' when fully answered."),
                 },
                 "reason": {"type": "string", "description": "one sentence: why this destination"},
             },
@@ -56,9 +62,18 @@ Specialists available:
 - data: does data science IN A NOTEBOOK — EDA, charts, preprocessing, training ML models.
         If a request needs data FROM the database first AND THEN analysis/modeling,
         route to 'sql' first; once the data is fetched, route to 'data'.
+- ingest: loads a user-uploaded CSV file INTO the database as a new table. Use this
+        only when the user wants their uploaded file STORED/SAVED in the database.
+        After ingestion the new table is queryable by 'sql'.
 
 If the request has already been fully answered by prior work, route to 'done'.
 Route to exactly one destination by calling the route tool."""
+
+
+def _wants_store(request: str) -> bool:
+    """Did the user ask to store/save the uploaded file in the database?"""
+    r = f" {request.lower()} "
+    return any(w in r for w in _STORE_WORDS)
 
 
 def _is_analysis_request(request: str) -> bool:
@@ -97,18 +112,41 @@ def supervisor_node(state: AppState) -> dict:
     if steps > MAX_STEPS:                              # circuit breaker fires
         return {"route": "done", "reason": "max steps reached", "steps": steps}
 
-    # If the user uploaded a file, the data is already in hand — skip SQL entirely
-    # and go straight to the data specialist (unless analysis is already done).
+    # --- Uploaded-file handling (intent-aware) -----------------------------------
+    # Two distinct modes, detected from the typed request:
+    #   (a) STORE -> ingest the file into the DB first, THEN answer the rest normally.
+    #   (b) otherwise -> analyze/train on the file DIRECTLY (the data agent reads it).
     if state.get("upload_path"):
-        if "data_result" in state:
-            return {"route": "done", "reason": "uploaded-file analysis complete", "steps": steps}
-        return {"route": "data", "reason": "user uploaded a data file; analyze it directly",
-                "steps": steps}
+        wants_store = _wants_store(state["request"])
+        ingested = state.get("ingest_result") is not None
+        has_data = "data_result" in state
+
+        if wants_store and not ingested:
+            return {"route": "ingest",
+                    "reason": "user wants the uploaded file stored in the database",
+                    "steps": steps}
+
+        if not wants_store:
+            # pure analyze/train on the file — no DB involved
+            if has_data:
+                return {"route": "done", "reason": "uploaded-file analysis complete",
+                        "steps": steps}
+            return {"route": "data", "reason": "analyze the uploaded file directly",
+                    "steps": steps}
+        # else: wants_store AND already ingested -> fall through to LLM routing below,
+        # which now sees the new table in the schema and decides query/analyze/done.
 
     llm = get_llm()
     # summarize what's been done — INCLUDING whether each step actually succeeded.
     # (Reporting only "ran" let the supervisor advance on a FAILED sql_result.)
     done = []
+    if state.get("ingest_result"):
+        ir = state["ingest_result"]
+        if ir.get("error"):
+            done.append(f"Ingestion FAILED: {ir['error']}.")
+        else:
+            done.append(f"Ingestion succeeded: created table '{ir['table']}' "
+                        f"({ir['rows']} rows). The SQL agent can now query it.")
     if "sql_result" in state:
         sql = state["sql_result"]
         if sql.get("error"):
@@ -134,6 +172,23 @@ def supervisor_node(state: AppState) -> dict:
 
     args = resp.tool_calls[0].arguments
     return {"route": args["destination"], "reason": args.get("reason", ""), "steps": steps}
+
+
+def ingest_node(state: AppState) -> dict:
+    """Load the uploaded CSV into Postgres as a new table (TRUSTED admin write), then
+    control returns to the supervisor. The ingest tool GRANTs SELECT to the read-only
+    agent role, so the SQL agent can immediately query the new table."""
+    path = state.get("upload_path")
+    if not path:
+        return {"ingest_result": {"error": "no uploaded file to ingest"}}
+    try:
+        from db_access.csv_ingest import ingest_csv, IngestError
+        meta = ingest_csv(path)                        # {table, rows, columns}
+        print(f"[ingest] stored '{meta['table']}' ({meta['rows']} rows) — "
+              f"SQL agent can now query it")
+        return {"ingest_result": meta}
+    except Exception as e:                             # IngestError or anything unexpected
+        return {"ingest_result": {"error": str(e)}}
 
 
 def sql_node(state: AppState) -> dict:
@@ -447,7 +502,7 @@ def route_decision(state: AppState) -> str:
     """Conditional edge: read state['route'], return the name of the next node.
     'done' goes to the synthesizer (compose the answer) before ending."""
     dest = state.get("route", "done")
-    return dest if dest in ("sql", "data") else "synthesizer"
+    return dest if dest in ("sql", "data", "ingest") else "synthesizer"
 
 
 def qa_decision(state: AppState) -> str:
@@ -465,15 +520,18 @@ def build_graph():
     g.add_node("supervisor", supervisor_node)
     g.add_node("sql", sql_node)
     g.add_node("data", data_node)                      # the flagship data-science worker
+    g.add_node("ingest", ingest_node)                  # user CSV -> database table
     g.add_node("qa", qa_node)                          # verification node
     g.add_node("synthesizer", synthesizer_node)        # final answer composer
 
     g.add_edge(START, "supervisor")                    # entry: always start at the supervisor
     g.add_conditional_edges("supervisor", route_decision,
-                            {"sql": "sql", "data": "data", "synthesizer": "synthesizer"})
+                            {"sql": "sql", "data": "data", "ingest": "ingest",
+                             "synthesizer": "synthesizer"})
     g.add_edge("sql", "qa")                            # SQL results go through QA
     g.add_conditional_edges("qa", qa_decision, {"sql": "sql", "supervisor": "supervisor"})
     g.add_edge("data", "supervisor")                   # after data work, reassess
+    g.add_edge("ingest", "supervisor")                 # after ingestion, reassess (then query it)
     g.add_edge("synthesizer", END)                     # synthesizer is the last stop
 
     return g.compile()

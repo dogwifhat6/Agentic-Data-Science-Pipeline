@@ -16,12 +16,13 @@ class AppState(TypedDict, total=False):
     file_type: str               # 'csv' | 'excel' when an upload is used
 
     # --- supervisor's decision ---
-    route: str                   # which worker the supervisor chose: 'sql' | 'done' (more later)
+    route: str                   # which worker the supervisor chose: 'sql' | 'data' | 'ingest' | 'done'
     reason: str                  # WHY it routed there — inspectable, per the explicit-routing lesson
 
     # --- worker outputs (each worker writes its slice) ---
     sql_result: dict[str, Any]   # the SQLResult, as a dict
     data_result: dict[str, Any]  # the Data agent's result (cells, summary, notebook path)
+    ingest_result: dict[str, Any]  # CSV->DB ingestion: {table, rows, columns} or {error}
 
     # --- final ---
     answer: str                  # the composed answer (the synthesizer will fill this)

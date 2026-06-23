@@ -8,15 +8,24 @@ All Postgres access for the agents. TWO critical design choices:
 
 2. We can hand the model the live schema, so it writes SQL against YOUR
    actual tables instead of hallucinating column names.
+
+CONNECTION CONFIG is now env-driven so the SAME code runs two ways:
+  - on the host (defaults below): localhost:5433
+  - inside Docker (compose sets the env vars): host `postgres`, port 5432
 """
+import os
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-# NOTE: agent_user / agent_pw — the locked-down role from schema.sql.
-# Port 5432 (change to 5433 here if you remapped the port earlier).
+# agent_user / agent_pw — the locked-down role from schema.sql.
+# Defaults match a host run (localhost:5433). docker-compose overrides AGENT_DB_HOST
+# to the service name `postgres` and AGENT_DB_PORT to the internal 5432.
 AGENT_DB = dict(
-    host="localhost", port=5433, dbname="telecom",
-    user="agent_user", password="agent_pw",
+    host=os.getenv("AGENT_DB_HOST", "localhost"),
+    port=int(os.getenv("AGENT_DB_PORT", "5433")),
+    dbname=os.getenv("AGENT_DB_NAME", "telecom"),
+    user=os.getenv("AGENT_DB_USER", "agent_user"),
+    password=os.getenv("AGENT_DB_PASSWORD", "agent_pw"),
 )
 
 

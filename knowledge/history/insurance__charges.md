@@ -35,3 +35,24 @@
 - AVOID NEXT TIME: Ensure all code cells run without errors by correcting variable definitions and programming mistakes before attempting model fitting.
 - Satisfaction: pending
 
+## Run 2026-06-19 17:05
+- Models tried: RandomForestRegressor, GradientBoostingRegressor, LinearRegression
+- Metric: mean_absolute_error = 2868.1780257874107
+- Trained: True | Sound: True
+- Assessment: The models trained include RandomForestRegressor, GradientBoostingRegressor, and LinearRegression. The primary metric used is Mean Absolute Error (MAE), with the best-performing model achieving an MAE of 2868.18. This approach is appropriate for regression tasks, and the results are meaningful given the context of the problem.
+- Satisfaction: pending
+
+## Run 2026-06-22 10:28
+- Models tried: RandomForestRegressor, GradientBoostingRegressor, LinearRegression
+- Metric: Mean Absolute Error = 2540.6624050771497
+- Trained: True | Sound: True
+- Assessment: Three regression models were successfully trained and evaluated using Mean Absolute Error (MAE) as the metric. The RandomForestRegressor performed best with MAE of 2540.66, but further hyperparameter tuning resulted in a higher MAE of 2661.83. Overall, this seems like a reasonable approach for a regression problem as the metric used is appropriate.
+- Satisfaction: pending
+
+## Run 2026-06-23 07:01
+- Models tried: Linear Regression, Random Forest, Gradient Boosting
+- Metric: Mean Absolute Error = 2450.9320604422956
+- Trained: True | Sound: True
+- Assessment: The models were successfully trained, and mean absolute error was used as the evaluation metric, which is appropriate for regression tasks. The Gradient Boosting model achieved the lowest MAE, indicating a good prediction performance on the given dataset.
+- Satisfaction: pending
+

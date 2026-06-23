@@ -12,3 +12,4 @@ jupyter_client
 ipykernel
 ddgs
 python-dotenv
+streamlit

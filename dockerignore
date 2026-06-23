@@ -1,0 +1,22 @@
+# .dockerignore  --  what NOT to copy into the image build context.
+# Keeps the image small and, critically, keeps your secret key OUT of the image.
+
+.env
+.git
+.gitignore
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+
+# generated artifacts — these are produced at runtime and persisted via volumes,
+# no reason to bake them into the image
+exports/
+notebooks/
+knowledge/history/
+*.ipynb
+
+# the dataset is git-ignored and volume-mounted, never baked in
+db/*.csv
