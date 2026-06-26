@@ -12,6 +12,7 @@ whether more work is needed or we're done. A step counter caps the loop.
 """
 from langgraph.graph import StateGraph, START, END
 from llm import get_llm
+from llm.agent_config import get_llm_for
 from agents.sql_agent import run_sql_agent
 from agents.data_agent import run_data_agent
 from agents.ml_researcher import run_ml_researcher
@@ -83,7 +84,7 @@ def _is_analysis_request(request: str) -> bool:
     r = request.lower()
     if any(w in r for w in ("train", "predict", "model", "classif", "regress", "forecast")):
         return False
-    llm = get_llm()
+    llm = get_llm_for("supervisor")
     resp = llm.generate([
         {"role": "system", "content":
          "Classify the user's data request as either 'analysis' (they want to explore, "
@@ -136,7 +137,7 @@ def supervisor_node(state: AppState) -> dict:
         # else: wants_store AND already ingested -> fall through to LLM routing below,
         # which now sees the new table in the schema and decides query/analyze/done.
 
-    llm = get_llm()
+    llm = get_llm_for("supervisor")
     # summarize what's been done — INCLUDING whether each step actually succeeded.
     # (Reporting only "ran" let the supervisor advance on a FAILED sql_result.)
     done = []
@@ -174,16 +175,93 @@ def supervisor_node(state: AppState) -> dict:
     return {"route": args["destination"], "reason": args.get("reason", ""), "steps": steps}
 
 
+def _combine_ingest_results(results: list[dict]) -> dict:
+    """Merge per-sheet ingest outcomes into one ingest_result. Always keeps the full
+    per-table detail under 'tables'; when there's exactly one entry (the normal CSV
+    case, or a single selected Excel sheet), ALSO mirrors table/rows/columns/error at
+    the top level so every existing single-table consumer (synthesizer.py,
+    supervisor_node's own done-summary, app_ui.py) keeps working unchanged."""
+    out = {"tables": results}
+    ok = [r for r in results if not r.get("error")]
+    failed = [r for r in results if r.get("error")]
+    if len(results) == 1:
+        out.update(results[0])
+    elif ok and not failed:
+        out["table"] = ", ".join(r["table"] for r in ok)
+        out["rows"] = sum(r["rows"] for r in ok)
+        out["columns"] = [c for r in ok for c in r["columns"]]
+    elif failed and not ok:
+        out["error"] = "; ".join(f"{r.get('sheet', '?')}: {r['error']}" for r in failed)
+    # mixed success/failure: leave only 'tables' populated — callers checking plain
+    # 'error'/'table' correctly see neither and should inspect 'tables' for detail.
+    return out
+
+
 def ingest_node(state: AppState) -> dict:
-    """Load the uploaded CSV into Postgres as a new table (TRUSTED admin write), then
+    """Load the uploaded file into Postgres as a new table (TRUSTED admin write), then
     control returns to the supervisor. The ingest tool GRANTs SELECT to the read-only
-    agent role, so the SQL agent can immediately query the new table."""
+    agent role, so the SQL agent can immediately query the new table.
+    CSV: ingests directly. Excel: ingests every sheet in state['selected_sheets'] (the
+    UI is responsible for asking the user which sheet(s) when a workbook has more
+    than one — this node does not guess). Before writing, a lightweight advisory call
+    to agents.table_architect suggests a table name and column-type hints from a
+    preview of the data; suggestions are only ever used after csv_ingest.py's own
+    validation, the same trust boundary the SQL agent already uses for SQL."""
+    import os
+    import pandas as pd
+    from db_access.csv_ingest import ingest_csv, ingest_excel
+    from agents.table_architect import suggest_table_design
+
     path = state.get("upload_path")
     if not path:
         return {"ingest_result": {"error": "no uploaded file to ingest"}}
+    ftype = state.get("file_type", "csv")
+
+    def _advise(preview: "pd.DataFrame", sheet_name: str | None = None) -> dict:
+        try:
+            return suggest_table_design(
+                source_name=os.path.basename(path),
+                columns_and_types={c: str(dt) for c, dt in preview.dtypes.items()},
+                sample_rows=preview.to_dict(orient="records"),
+                sheet_name=sheet_name,
+            )
+        except Exception:
+            return {"table_name": None, "column_type_overrides": {}, "note": ""}
+
     try:
-        from db_access.csv_ingest import ingest_csv, IngestError
-        meta = ingest_csv(path)                        # {table, rows, columns}
+        if ftype == "excel":
+            sheets = state.get("selected_sheets") or []
+            if not sheets:
+                return {"ingest_result": {
+                    "error": "this workbook has multiple sheets — select which sheet(s) "
+                             "to store before ingesting"}}
+            results = []
+            for sheet in sheets:
+                try:
+                    preview = pd.read_excel(path, sheet_name=sheet, nrows=5)
+                    hints = _advise(preview, sheet_name=sheet)
+                    meta = ingest_excel(path, sheet, table=hints.get("table_name"),
+                                         type_overrides=hints.get("column_type_overrides"))
+                    meta["sheet"] = sheet
+                    if hints.get("note"):
+                        meta["advisor_note"] = hints["note"]
+                    print(f"[ingest] sheet '{sheet}' -> table '{meta['table']}' "
+                          f"({meta['rows']} rows)")
+                    results.append(meta)
+                except Exception as e:
+                    results.append({"sheet": sheet, "error": str(e)})
+            return {"ingest_result": _combine_ingest_results(results)}
+
+        # CSV path
+        try:
+            preview = pd.read_csv(path, nrows=5)
+            hints = _advise(preview)
+        except Exception:
+            hints = {"table_name": None, "column_type_overrides": {}, "note": ""}
+        meta = ingest_csv(path, table=hints.get("table_name"),
+                           type_overrides=hints.get("column_type_overrides"))
+        if hints.get("note"):
+            meta["advisor_note"] = hints["note"]
         print(f"[ingest] stored '{meta['table']}' ({meta['rows']} rows) — "
               f"SQL agent can now query it")
         return {"ingest_result": meta}
@@ -212,29 +290,82 @@ def _run_slug(request: str) -> str:
 
 def _upload_prelude(state: AppState, run_name: str) -> tuple[str, dict] | tuple[None, None]:
     """Upload -> Data handoff. The user provided a CSV or Excel file directly (no DB).
-    Read it into the kernel as `df`. pandas reads both formats, so this covers CSV
-    upload AND Excel-as-input in one path. Returns (prelude_code, metadata)."""
+    Read it into the kernel as `df`. Returns (prelude_code, metadata).
+    CSV: unchanged, single df. Excel: a workbook can have multiple sheets, so this
+    loads every sheet in state['selected_sheets'] into its OWN dataframe (df_<sheet>),
+    with `df` pointing at the first one for backward compatibility with code/EDA that
+    assumes a single `df`. If the workbook has more than one sheet and none has been
+    selected yet, this returns an error asking the UI to ask the user first — it never
+    silently picks one sheet and drops the rest the way plain pd.read_excel() would."""
     import os
     import pandas as pd
+    from db_access.csv_ingest import _safe_ident
     path = state.get("upload_path")
     if not path:
         return None, None
     if not os.path.exists(path):
         return None, {"error": f"uploaded file not found: {path}"}
     ftype = state.get("file_type") or ("excel" if path.lower().endswith((".xlsx", ".xls")) else "csv")
-    try:
-        # read once here just to capture metadata (shape/columns) for the handoff message
-        df = pd.read_excel(path) if ftype == "excel" else pd.read_csv(path)
-    except Exception as e:
-        return None, {"error": f"could not read uploaded file: {e}"}
 
-    reader = "pd.read_excel" if ftype == "excel" else "pd.read_csv"
-    prelude = (
-        "import pandas as pd\n"
-        f"df = {reader}(r'{path}')\n"
-        "print('Loaded df from uploaded file:', df.shape)"
-    )
-    return prelude, {"path": os.path.abspath(path), "rows": len(df), "columns": list(df.columns)}
+    if ftype != "excel":
+        try:
+            df = pd.read_csv(path)
+        except Exception as e:
+            return None, {"error": f"could not read uploaded file: {e}"}
+        prelude = (
+            "import pandas as pd\n"
+            f"df = pd.read_csv(r'{path}')\n"
+            "print('Loaded df from uploaded file:', df.shape)"
+        )
+        return prelude, {"path": os.path.abspath(path), "rows": len(df), "columns": list(df.columns)}
+
+    # Excel: figure out which sheet(s) we're actually loading.
+    try:
+        all_sheets = pd.ExcelFile(path).sheet_names
+    except Exception as e:
+        return None, {"error": f"could not read Excel file: {e}"}
+    sheets = state.get("selected_sheets") or None
+    if not sheets:
+        if len(all_sheets) > 1:
+            return None, {"error": f"this workbook has {len(all_sheets)} sheets "
+                                    f"{all_sheets} — select which sheet(s) to analyze first"}
+        sheets = all_sheets   # single-sheet workbook: nothing to ask, just load it
+
+    try:
+        frames = {s: pd.read_excel(path, sheet_name=s) for s in sheets}
+    except Exception as e:
+        return None, {"error": f"could not read sheet(s) {sheets}: {e}"}
+
+    # one python-safe variable per sheet (df_<sanitized_sheet_name>), de-duplicated the
+    # same way csv_ingest.py de-dupes column names, so two oddly-named sheets can never
+    # collide on the same variable.
+    seen, var_of = {}, {}
+    for s in sheets:
+        base = f"df_{_safe_ident(s)}"
+        if base in seen:
+            seen[base] += 1
+            base = f"{base}_{seen[base]}"
+        else:
+            seen[base] = 0
+        var_of[s] = base
+
+    lines = ["import pandas as pd"]
+    for s, var in var_of.items():
+        lines.append(f"{var} = pd.read_excel(r'{path}', sheet_name='{s}')")
+    first_var = next(iter(var_of.values()))
+    lines.append(f"df = {first_var}  # convenience alias to the first selected sheet")
+    shapes = ", ".join(f"'{var}': {var}.shape" for var in var_of.values())
+    lines.append(f"print('Loaded sheet(s):', {{{shapes}}})")
+    prelude = "\n".join(lines)
+
+    primary = frames[sheets[0]]
+    return prelude, {
+        "path": os.path.abspath(path),
+        "rows": len(primary),
+        "columns": list(primary.columns),
+        "sheets": sheets,
+        "sheet_variables": var_of,
+    }
 
 
 def _handoff_prelude(state: AppState, run_name: str) -> tuple[str, dict] | tuple[None, None]:
@@ -302,7 +433,7 @@ def _infer_target(request: str, columns: list[str]) -> str:
             return col
     # 2. LLM fallback: which column is being predicted?
     try:
-        llm = get_llm()
+        llm = get_llm_for("supervisor")
         resp = llm.generate([
             {"role": "system", "content":
              "Given a user request and a list of dataframe columns, reply with ONLY the "

@@ -16,6 +16,18 @@ Ingestion is admin and trusted; everything downstream stays read-only and guarde
 Connection config is env-driven, same as the rest of db_access (localhost:5433 on the
 host; service name `postgres`:5432 inside Docker — the compose app service must carry
 the POSTGRES_* admin vars, see the chat).
+
+EXCEL: a workbook can have multiple sheets, so there is no single "ingest this file"
+call the way there is for CSV — `list_excel_sheets()` lets a caller (the UI) show the
+user what's in the file, and `ingest_excel()` loads exactly ONE named sheet per call.
+Both CSV and Excel ingestion funnel through the same `_load_dataframe()` core, so
+there is still exactly one place that talks to Postgres.
+
+TYPE OVERRIDES: `type_overrides` lets a caller suggest a Postgres type for specific
+columns (e.g. agents/table_architect.py flagging a zip code that would otherwise be
+misread as BIGINT, losing leading zeros). This file still does ALL the validation —
+overrides only ever replace the *guessed* type for a column that already exists in
+the DataFrame; they never add columns, rename anything, or touch the DDL template.
 """
 import os
 import re
@@ -64,23 +76,24 @@ def _pg_type(dtype) -> str:
     return "TEXT"
 
 
-def ingest_csv(path: str, table: str | None = None, if_exists: str = "replace") -> dict:
-    """Load a CSV into Postgres as a new table (as ADMIN), then GRANT SELECT to the
-    read-only agent role. Returns metadata: {table, rows, columns}.
-    `if_exists`: 'replace' (drop+recreate), 'append', or 'fail'."""
-    if not os.path.exists(path):
-        raise IngestError(f"file not found: {path}")
-    try:
-        df = pd.read_csv(path)
-    except Exception as e:
-        raise IngestError(f"could not read CSV: {e}")
+def _load_dataframe(df: pd.DataFrame, table_hint: str, if_exists: str = "replace",
+                     type_overrides: dict[str, str] | None = None) -> dict:
+    """Shared core: write an already-loaded DataFrame into Postgres as `table_hint`
+    (sanitized), as ADMIN, then GRANT SELECT to the read-only agent role. Both
+    ingest_csv() and ingest_excel() call this, so there is exactly ONE place that
+    talks to the database for file ingestion — same single-write-path principle as
+    the rest of this module.
+    `type_overrides`: optional {column_name: PG_TYPE}. May come from a caller like
+    agents/table_architect.py's advisory suggestions, but this function is what
+    actually decides what lands in the DDL — every override is matched against the
+    REAL sanitized column list; anything for a column that doesn't exist is ignored.
+    Returns metadata: {table, rows, columns}."""
     if df.empty:
-        raise IngestError("CSV has no rows.")
+        raise IngestError("source has no rows.")
 
-    # table name from arg or file stem — always sanitized
-    tbl = _safe_ident(table or os.path.splitext(os.path.basename(path))[0])
+    tbl = _safe_ident(table_hint)
 
-    # sanitize + de-duplicate column names (CSV headers can be anything / repeat)
+    # sanitize + de-duplicate column names (file headers can be anything / repeat)
     seen, cols = {}, []
     for c in df.columns:
         name = _safe_ident(c)
@@ -92,7 +105,9 @@ def ingest_csv(path: str, table: str | None = None, if_exists: str = "replace") 
         cols.append(name)
     df.columns = cols
 
-    coldefs = ", ".join(f'"{c}" {_pg_type(dt)}' for c, dt in zip(cols, df.dtypes))
+    overrides = type_overrides or {}
+    coldefs = ", ".join(
+        f'"{c}" {overrides.get(c, _pg_type(dt))}' for c, dt in zip(cols, df.dtypes))
 
     conn = psycopg2.connect(**ADMIN_DB)
     try:
@@ -130,14 +145,70 @@ def ingest_csv(path: str, table: str | None = None, if_exists: str = "replace") 
     return {"table": tbl, "rows": len(df), "columns": cols}
 
 
+def ingest_csv(path: str, table: str | None = None, if_exists: str = "replace",
+               type_overrides: dict[str, str] | None = None) -> dict:
+    """Load a CSV into Postgres as a new table. `if_exists`: 'replace' (drop+recreate),
+    'append', or 'fail'. See _load_dataframe() for the actual write logic."""
+    if not os.path.exists(path):
+        raise IngestError(f"file not found: {path}")
+    try:
+        df = pd.read_csv(path)
+    except Exception as e:
+        raise IngestError(f"could not read CSV: {e}")
+
+    table_hint = table or os.path.splitext(os.path.basename(path))[0]
+    return _load_dataframe(df, table_hint, if_exists, type_overrides)
+
+
+def list_excel_sheets(path: str) -> list[str]:
+    """Return the sheet names in an Excel workbook, so a caller (the UI) can ask the
+    user which sheet(s) to ingest BEFORE anything gets written to the database."""
+    if not os.path.exists(path):
+        raise IngestError(f"file not found: {path}")
+    try:
+        return pd.ExcelFile(path).sheet_names
+    except Exception as e:
+        raise IngestError(f"could not read Excel file: {e}")
+
+
+def ingest_excel(path: str, sheet_name: str, table: str | None = None,
+                  if_exists: str = "replace",
+                  type_overrides: dict[str, str] | None = None) -> dict:
+    """Load ONE sheet of an Excel workbook into Postgres as a new table. Call this
+    once per sheet the user selects (see list_excel_sheets) — a multi-sheet workbook
+    becomes multiple tables, never one table silently built from whatever sheet
+    pandas happens to open first.
+    Default table name is '<file_stem>_<sheet_name>' (sanitized) so sheets from the
+    same workbook never collide; pass `table` to override."""
+    if not os.path.exists(path):
+        raise IngestError(f"file not found: {path}")
+    try:
+        df = pd.read_excel(path, sheet_name=sheet_name)
+    except Exception as e:
+        raise IngestError(f"could not read sheet '{sheet_name}': {e}")
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    table_hint = table or f"{stem}_{sheet_name}"
+    return _load_dataframe(df, table_hint, if_exists, type_overrides)
+
+
 if __name__ == "__main__":
-    # standalone smoke test, in the project's style: ingest a CSV, print metadata.
+    # standalone smoke test, in the project's style.
     #   python -m db_access.csv_ingest path/to/file.csv [table_name]
+    #   python -m db_access.csv_ingest path/to/file.xlsx                  -> lists sheets
+    #   python -m db_access.csv_ingest path/to/file.xlsx <sheet_name> [table_name]
     import sys
     if len(sys.argv) < 2:
-        print("usage: python -m db_access.csv_ingest <csv_path> [table_name]")
+        print("usage: python -m db_access.csv_ingest <path> [sheet_name] [table_name]")
         raise SystemExit(1)
-    meta = ingest_csv(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
+    src = sys.argv[1]
+    if src.lower().endswith((".xlsx", ".xls")):
+        if len(sys.argv) < 3:
+            print(f"sheets available: {list_excel_sheets(src)}")
+            raise SystemExit(0)
+        meta = ingest_excel(src, sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+    else:
+        meta = ingest_csv(src, sys.argv[2] if len(sys.argv) > 2 else None)
     print(f"ingested -> table '{meta['table']}'  rows={meta['rows']}")
     print(f"columns: {meta['columns']}")
     print(f"(GRANTed SELECT to {AGENT_ROLE} — the SQL agent can now query it)")

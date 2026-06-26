@@ -12,6 +12,7 @@ forever). The kernel is a separate process; later we sandbox it in Docker.
 """
 from dataclasses import dataclass, field
 from llm import get_llm
+from llm.agent_config import get_llm_for
 from tools.kernel import JupyterKernel, CellOutput
 
 MAX_CELLS = 35   # richer pipeline (EDA + multi-model + RandomizedSearchCV + eval) plus
@@ -135,7 +136,7 @@ def run_data_agent(task: str, kernel: JupyterKernel | None = None,
     the agent skips defining X/y. If None, the guard gives a generic hint."""
     own_kernel = kernel is None
     k = kernel or JupyterKernel()
-    llm = get_llm(provider)
+    llm = get_llm(provider) if provider else get_llm_for("data_agent")
     cells: list[Cell] = []
 
     try:

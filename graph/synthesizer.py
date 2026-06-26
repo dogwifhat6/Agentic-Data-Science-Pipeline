@@ -7,6 +7,7 @@ numbers, no outside knowledge, no embellishment. A synthesizer that hallucinates
 at the last step is worse than none — it undoes the QA work upstream.
 """
 from llm import get_llm
+from llm.agent_config import get_llm_for
 from graph.state import AppState
 
 SYNTH_SYS = """You write the final answer for a data assistant.
@@ -99,7 +100,7 @@ def _format_results(state: AppState) -> str:
 
 def synthesizer_node(state: AppState) -> dict:
     """Compose the final answer from accumulated state. Writes state['answer']."""
-    llm = get_llm()
+    llm = get_llm_for("synthesizer")
     messages = [
         {"role": "system", "content": SYNTH_SYS},
         {"role": "user", "content":

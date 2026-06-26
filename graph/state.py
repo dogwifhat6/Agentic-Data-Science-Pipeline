@@ -13,7 +13,12 @@ class AppState(TypedDict, total=False):
     # --- input ---
     request: str                 # the user's natural-language request
     upload_path: str             # optional: path to an uploaded CSV/Excel file (bypasses SQL)
-    file_type: str               # 'csv' | 'excel' when an upload is used
+    file_type: str                # 'csv' | 'excel' when an upload is used
+    selected_sheets: list[str]   # Excel only: which sheet(s) the user picked, via the UI's
+                                   # interactive picker — required whenever file_type=='excel'
+                                   # and the workbook has more than one sheet. Used by both
+                                   # ingest_node (storage) and _upload_prelude (analysis), so
+                                   # the same selection drives whichever the supervisor routes to.
 
     # --- supervisor's decision ---
     route: str                   # which worker the supervisor chose: 'sql' | 'data' | 'ingest' | 'done'

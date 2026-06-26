@@ -12,6 +12,7 @@ Flow:
 import re
 from dataclasses import dataclass
 from llm import get_llm
+from llm.agent_config import get_llm_for
 from db_access.postgres import run_select, get_schema_text
 from db_access.sql_guard import guard, UnsafeSQLError
 
@@ -84,7 +85,7 @@ class SQLResult:
 
 
 def run_sql_agent(question: str, provider: str | None = None, feedback: str | None = None) -> SQLResult:
-    llm = get_llm(provider)                              # provider-agnostic
+    llm = get_llm(provider) if provider else get_llm_for("sql_agent")
     schema = get_schema_text()                           # 1. live schema context
     user_content = question
     if feedback:                                         # a QA retry: tell the model what was wrong

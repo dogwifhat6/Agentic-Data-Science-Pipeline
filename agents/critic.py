@@ -14,6 +14,7 @@ trusting a self-report — same "verify, don't trust" principle as the rest of t
 import json
 from dataclasses import dataclass, field
 from llm import get_llm
+from llm.agent_config import get_llm_for
 
 
 @dataclass
@@ -73,7 +74,7 @@ def run_critic(eda_summary, cells, provider: str | None = None) -> CriticVerdict
     if isinstance(eda_summary, dict):
         eda_summary = json.dumps(eda_summary, default=str)
 
-    llm = get_llm(provider)
+    llm = get_llm(provider) if provider else get_llm_for("critic")
     resp = llm.generate([
         {"role": "system", "content": JUDGE_SYS},
         {"role": "user", "content": f"EDA findings:\n{eda_summary}\n\n"

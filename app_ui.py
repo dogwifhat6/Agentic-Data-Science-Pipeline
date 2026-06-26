@@ -58,8 +58,21 @@ def _render_update(node_name: str, update: dict):
                    else f"⚠️ QA flagged: {update.get('qa_feedback', '')}")
     if update.get("ingest_result"):
         ir = update["ingest_result"]
-        st.caption(f"❌ ingest error: {ir['error']}" if ir.get("error")
-                   else f"🗄️ stored table **{ir['table']}** ({ir['rows']} rows)")
+        tables = ir.get("tables") or []
+        if len(tables) > 1:
+            # multi-sheet Excel ingest: one line per sheet, success or failure
+            for t in tables:
+                if t.get("error"):
+                    st.caption(f"❌ sheet '{t.get('sheet', '?')}': {t['error']}")
+                else:
+                    note = f" — _{t['advisor_note']}_" if t.get("advisor_note") else ""
+                    st.caption(f"🗄️ sheet **{t.get('sheet', '?')}** → table "
+                               f"**{t['table']}** ({t['rows']} rows){note}")
+        elif ir.get("error"):
+            st.caption(f"❌ ingest error: {ir['error']}")
+        else:
+            note = f" — _{ir['advisor_note']}_" if ir.get("advisor_note") else ""
+            st.caption(f"🗄️ stored table **{ir['table']}** ({ir['rows']} rows){note}")
     if update.get("sql_result"):
         sr = update["sql_result"]
         if sr.get("error"):
@@ -81,18 +94,44 @@ def _render_update(node_name: str, update: dict):
 # --- inputs ---
 uploaded = st.file_uploader("Optional — upload a CSV or Excel file",
                             type=["csv", "xlsx", "xls"])
+
+upload_path, upload_ftype, selected_sheets = None, None, None
+sheets_pending = False   # True = multi-sheet Excel file uploaded, nothing picked yet
+
+if uploaded is not None:
+    upload_path, upload_ftype = _save_upload(uploaded)
+    st.info(f"Uploaded **{uploaded.name}** → `{upload_path}`")
+    if upload_ftype == "excel":
+        from db_access.csv_ingest import list_excel_sheets
+        try:
+            sheets = list_excel_sheets(upload_path)
+        except Exception as e:
+            st.error(f"Could not read Excel file: {e}")
+            sheets = []
+        if len(sheets) > 1:
+            # ask EVERY time — a workbook's sheets are only known once it's uploaded,
+            # so this can't be decided ahead of time the way file_type can.
+            selected_sheets = st.multiselect(
+                f"This workbook has {len(sheets)} sheets — pick which one(s) to use",
+                sheets)
+            sheets_pending = len(selected_sheets) == 0
+        elif sheets:
+            selected_sheets = sheets   # only one sheet — nothing to ask
+
 request = st.text_input(
     "Your request",
     placeholder="e.g. store this file in the database and tell me the churn rate")
-run = st.button("Run", type="primary", disabled=not request.strip())
+if sheets_pending:
+    st.caption("⬆️ Select at least one sheet above before running.")
+run = st.button("Run", type="primary", disabled=not request.strip() or sheets_pending)
 
 if run and request.strip():
     state = {"request": request.strip(), "steps": 0}
-    if uploaded is not None:
-        path, ftype = _save_upload(uploaded)
-        state["upload_path"] = path
-        state["file_type"] = ftype
-        st.info(f"Uploaded **{uploaded.name}** → `{path}`")
+    if upload_path:
+        state["upload_path"] = upload_path
+        state["file_type"] = upload_ftype
+        if selected_sheets:
+            state["selected_sheets"] = selected_sheets
 
     graph = get_graph()
     final_answer = None

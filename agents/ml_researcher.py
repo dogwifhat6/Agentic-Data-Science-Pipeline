@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass, field
 from llm import get_llm
+from llm.agent_config import get_llm_for
 from tools.web_search import search_summary
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parent.parent / "knowledge"
@@ -156,7 +157,7 @@ def run_ml_researcher(problem: str, columns: list[str], eda_summary,
     dict from the fixed EDA (preferred) or a plain string. `history` is the verified
     record of PAST attempts on this exact problem (from the critic) — used to repeat
     what worked and avoid what didn't. Returns grounded guidance + theory."""
-    llm = get_llm(provider)
+    llm = get_llm(provider) if provider else get_llm_for("ml_researcher")
 
     # pick + load static knowledge BEFORE stringifying the EDA (we need the dict)
     section_names = _pick_sections(problem, eda_summary)
