@@ -26,9 +26,21 @@ env/
 # ---- Jupyter ----
 .ipynb_checkpoints/
 *.ipynb_checkpoints
+session_*.ipynb
 
 # ---- OS / editor noise ----
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+
+# ---- Node / Frontend ----
+node_modules/
+frontend/node_modules/
+frontend/dist/
+package-lock.json
+
+# ---- Runtime artifacts ----
+uploads/
+exports/
+*.patch

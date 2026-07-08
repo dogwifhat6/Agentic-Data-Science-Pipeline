@@ -58,6 +58,16 @@ NEVER call train_test_split or model.fit before X and y are defined and printed.
 Only call finish AFTER a model has actually been trained and evaluated (a real
 model.fit has run without error). Do not claim success you have not achieved.
 
+CONCISENESS RULES — follow these strictly:
+- Print only KEY metrics and shapes, never entire DataFrames (use .head(5) max).
+- For df.info(), use df.info(verbose=False) or just print dtypes and shape.
+- Do NOT print full classification reports unless specifically asked — print the
+  primary metric (accuracy, F1, etc.) as a single line.
+- Your 'finish' summary MUST directly answer the user's original question with
+  CONCRETE numbers (e.g. "Churn rate is 26.5%" not "Analysis complete").
+- Keep each cell focused on ONE step. No cell should produce more than ~20 lines
+  of output.
+
 Available libraries: pandas, numpy, matplotlib, scikit-learn.
 """
 

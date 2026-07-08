@@ -24,6 +24,7 @@ from db_access.csv_export import export_query_to_csv
 from tools.notebook_writer import write_notebook
 from graph.state import AppState
 from graph.qa import qa_node
+from graph.data_qa import data_qa_node
 from graph.synthesizer import synthesizer_node
 
 MAX_STEPS = 5   # circuit breaker — the "most expensive mistake" guard. Never omit this.
@@ -488,8 +489,11 @@ def _table_from_sql(sql: str) -> str:
 def data_node(state: AppState) -> dict:
     """The Data agent as a graph node. For modeling tasks it runs a 3-phase flow on
     ONE shared kernel: EDA -> ML researcher -> guided modeling. The kernel keeps df
-    and all EDA state alive across phases. For non-modeling tasks it runs once."""
+    and all EDA state alive across phases. For non-modeling tasks it runs once.
+    On a data_qa retry, incorporates the verification feedback into the task."""
     run_name = _run_slug(state["request"])
+    # If this is a retry triggered by data_qa, incorporate the feedback
+    qa_feedback = state.get("data_qa_feedback") if not state.get("data_qa_ok", True) else None
     # Two front doors: an uploaded CSV/Excel file (no DB), or the SQL->CSV handoff.
     if state.get("upload_path"):
         prelude, meta = _upload_prelude(state, run_name)
@@ -623,6 +627,9 @@ def data_node(state: AppState) -> dict:
         task = (f"The data is ALREADY LOADED in the kernel as a pandas DataFrame `df` "
                 f"({meta['rows']} rows, columns: {meta['columns']}). DO NOT invent data. "
                 f"Begin with df.shape, df.info(), df.describe().\n\nTask: {state['request']}")
+    if qa_feedback:
+        task += (f"\n\nIMPORTANT — PREVIOUS ATTEMPT FAILED VERIFICATION: {qa_feedback}\n"
+                 f"Address these specific issues in this attempt.")
     result = run_data_agent(task, prelude=prelude)
     return {"data_result": _finalize_data_result(
         state["request"], result.cells, result.summary, result.error, meta, prelude,
@@ -644,6 +651,14 @@ def qa_decision(state: AppState) -> str:
     return "supervisor"                                # passed (or out of retries) -> reassess
 
 
+def data_qa_decision(state: AppState) -> str:
+    """Conditional edge after data_qa: retry the data agent, or hand back to supervisor.
+    If data_qa failed AND retries remain, go back to 'data'. Otherwise to 'supervisor'."""
+    if not state.get("data_qa_ok", True) and not state.get("data_qa_exhausted", False):
+        return "data"                                  # bounce back for a corrected attempt
+    return "supervisor"                                # passed (or out of retries) -> reassess
+
+
 def build_graph():
     """Assemble nodes + edges into a compiled, runnable graph."""
     g = StateGraph(AppState)
@@ -652,7 +667,8 @@ def build_graph():
     g.add_node("sql", sql_node)
     g.add_node("data", data_node)                      # the flagship data-science worker
     g.add_node("ingest", ingest_node)                  # user CSV -> database table
-    g.add_node("qa", qa_node)                          # verification node
+    g.add_node("qa", qa_node)                          # SQL result verification
+    g.add_node("data_qa", data_qa_node)                # data result verification
     g.add_node("synthesizer", synthesizer_node)        # final answer composer
 
     g.add_edge(START, "supervisor")                    # entry: always start at the supervisor
@@ -661,7 +677,9 @@ def build_graph():
                              "synthesizer": "synthesizer"})
     g.add_edge("sql", "qa")                            # SQL results go through QA
     g.add_conditional_edges("qa", qa_decision, {"sql": "sql", "supervisor": "supervisor"})
-    g.add_edge("data", "supervisor")                   # after data work, reassess
+    g.add_edge("data", "data_qa")                      # data results go through data_qa
+    g.add_conditional_edges("data_qa", data_qa_decision,
+                            {"data": "data", "supervisor": "supervisor"})
     g.add_edge("ingest", "supervisor")                 # after ingestion, reassess (then query it)
     g.add_edge("synthesizer", END)                     # synthesizer is the last stop
 

@@ -13,3 +13,4 @@ ipykernel
 ddgs
 python-dotenv
 streamlit
+ollama

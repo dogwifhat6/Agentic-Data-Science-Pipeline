@@ -31,12 +31,20 @@ class AppState(TypedDict, total=False):
 
     # --- final ---
     answer: str                  # the composed answer (the synthesizer will fill this)
+    answer_notebook: str          # path to a .ipynb recording the request + results + answer —
+                                   # written for EVERY request, not just data-agent runs
 
-    # --- QA / verification ---
+    # --- QA / verification (SQL) ---
     qa_ok: bool                  # did the last result pass verification?
     qa_feedback: str             # specific problems found, fed back to the agent on retry
     qa_retries: int              # how many regeneration attempts so far
     qa_exhausted: bool           # ran out of retries; result accepted but flagged unverified
+
+    # --- QA / verification (Data agent) ---
+    data_qa_ok: bool             # did the data result pass verification?
+    data_qa_feedback: str        # specific problems, fed back to data agent on retry
+    data_qa_retries: int         # how many data-agent regeneration attempts so far
+    data_qa_exhausted: bool      # ran out of retries; result accepted but flagged unverified
 
     # --- control / safety ---
     steps: int                   # circuit breaker: how many supervisor hops so far

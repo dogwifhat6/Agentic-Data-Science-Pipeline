@@ -95,11 +95,16 @@ def _format_results(state: AppState) -> str:
                 parts.append(f"The dataset CSV is at: {data['csv']}")
             if data.get("handoff_to_user"):
                 parts.append(f"IMPORTANT — TELL THE USER: {data['handoff_to_user']}")
+            if state.get("data_qa_exhausted"):
+                parts.append("NOTE: this data result did not pass automated verification — "
+                             "flag it as unverified and mention that the user should double-check.")
     return "\n".join(parts) if parts else "No results were gathered."
 
 
 def synthesizer_node(state: AppState) -> dict:
-    """Compose the final answer from accumulated state. Writes state['answer']."""
+    """Compose the final answer from accumulated state, then write a downloadable
+    notebook recording the request, what was done, and the answer — for EVERY
+    request type, not just ones that went through the data agent's live kernel."""
     llm = get_llm_for("synthesizer")
     messages = [
         {"role": "system", "content": SYNTH_SYS},
@@ -107,4 +112,12 @@ def synthesizer_node(state: AppState) -> dict:
             f"Question: {state['request']}\n\nResults gathered:\n{_format_results(state)}"},
     ]
     resp = llm.generate(messages)              # plain text generation, no tools
-    return {"answer": resp.text or "(no answer produced)"}
+    answer = resp.text or "(no answer produced)"
+
+    from graph.supervisor import _run_slug      # lazy import: supervisor.py imports
+                                                  # THIS module, so this avoids a circular
+                                                  # import at module load time
+    from tools.notebook_writer import write_answer_notebook
+    nb_path = write_answer_notebook(state, answer, f"session_{_run_slug(state['request'])}.ipynb")
+
+    return {"answer": answer, "answer_notebook": nb_path}
