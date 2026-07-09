@@ -14,3 +14,6 @@ ddgs
 python-dotenv
 streamlit
 ollama
+fastapi
+uvicorn[standard]
+python-multipart
